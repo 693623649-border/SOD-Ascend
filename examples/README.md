@@ -119,6 +119,7 @@ under `recipe/` instead.
 | `otb_trainer/`                     | OTB                            | `adv_estimator=optimal_token_baseline`              |
 | `mtp_trainer/`                     | DAPO + MTP (MiMo-7B)           | `adv_estimator=grpo`, MTP flags                     |
 | `on_policy_distillation_trainer/`  | on-policy distillation         | GRPO + distillation loss                            |
+| `SOD/`                             | step-wise on-policy distillation | GRPO + step-weighted OPD on Ascend A3             |
 | `flowgrpo_trainer/`                | Flow-GRPO (diffusion)          | image-gen specific                                  |
 
 ### Feature / infra

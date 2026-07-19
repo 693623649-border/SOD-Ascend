@@ -804,6 +804,9 @@ distillation:
     clip_ratio: 0.2
     clip_ratio_low: 0.2
     clip_ratio_high: 0.2
+    stepwise_enable: false
+    stepwise_epsilon: 1.0e-06
+    stepwise_delta: 0.2
   n_gpus_per_node: 8
   nnodes: 0
   teacher_models:

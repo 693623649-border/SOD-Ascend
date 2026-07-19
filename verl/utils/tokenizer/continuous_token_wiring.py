@@ -17,8 +17,18 @@ from __future__ import annotations
 
 import logging
 import re
-from enum import StrEnum
 from typing import Any
+
+try:
+    from enum import StrEnum
+except ImportError:  # Python 3.10; verl supports Python >=3.10.
+    from enum import Enum
+
+    class StrEnum(str, Enum):
+        """Minimal stdlib StrEnum compatibility for explicit string values."""
+
+        def __str__(self) -> str:
+            return str(self.value)
 
 from .continuous_token import (
     ContinuousTokenBuilder,

@@ -120,6 +120,84 @@ def compute_distillation_loss_range(
     }
 
 
+def compute_stepwise_opd_weights(
+    student_log_probs: torch.Tensor,
+    teacher_log_probs: torch.Tensor,
+    response_mask: torch.Tensor,
+    epsilon: float = 1e-6,
+    delta: float = 0.2,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    r"""Compute SOD weights from contiguous assistant-token spans.
+
+    ``response_mask`` is one for student-generated assistant tokens and zero
+    for tool observations and padding. Each contiguous run of ones is a SOD
+    reasoning step. The implementation stays on the input device and avoids
+    per-token ``Tensor.item()`` calls, which is important on Ascend NPUs.
+
+    For step :math:`k`, the divergence and weight are
+
+    .. math::
+
+        d_k = |I_k|^{-1} \sum_{t \in I_k}
+              |\log \pi_\theta(y_t) - \log \pi_T(y_t)|,
+
+        w_1 = 1, \quad
+        w_k = \min\left(\frac{d_1 + \epsilon}{d_k + \epsilon}, 1 + \delta\right).
+
+    The second expression is the telescoped form of Eq. (7) in the SOD
+    paper. Inputs are detached when deriving weights, so the adaptive weights
+    do not introduce a second gradient path.
+
+    Returns:
+        A tuple containing per-token weights, per-step divergences, per-step
+        weights, and the valid-step mask. Per-step tensors use the response
+        sequence length as their second dimension; unused entries are zero.
+    """
+    if student_log_probs.ndim != 2:
+        raise ValueError(f"student_log_probs must be rank 2, got shape {student_log_probs.shape}.")
+    if teacher_log_probs.shape != student_log_probs.shape:
+        raise ValueError(
+            "teacher_log_probs must have the same shape as student_log_probs, "
+            f"got {teacher_log_probs.shape} and {student_log_probs.shape}."
+        )
+    if response_mask.shape != student_log_probs.shape:
+        raise ValueError(
+            "response_mask must have the same shape as log probabilities, "
+            f"got {response_mask.shape} and {student_log_probs.shape}."
+        )
+    if epsilon <= 0:
+        raise ValueError(f"epsilon must be greater than zero, got {epsilon}.")
+    if delta < 0:
+        raise ValueError(f"delta must be non-negative, got {delta}.")
+
+    with torch.no_grad():
+        mask = response_mask.bool()
+        previous_mask = torch.cat([torch.zeros_like(mask[:, :1]), mask[:, :-1]], dim=1)
+        step_starts = mask & ~previous_mask
+        step_ids = step_starts.long().cumsum(dim=1) - 1
+        safe_step_ids = step_ids.clamp_min(0)
+
+        divergence_per_token = (student_log_probs.detach() - teacher_log_probs.detach()).abs().float()
+        step_divergence_sums = torch.zeros_like(divergence_per_token)
+        step_divergence_sums.scatter_add_(1, safe_step_ids, divergence_per_token * mask)
+
+        step_token_counts = torch.zeros_like(divergence_per_token)
+        step_token_counts.scatter_add_(1, safe_step_ids, mask.to(divergence_per_token.dtype))
+        valid_steps = step_token_counts > 0
+        step_divergences = step_divergence_sums / step_token_counts.clamp_min(1)
+
+        first_step_divergence = step_divergences[:, :1]
+        step_weights = (first_step_divergence + epsilon) / (step_divergences + epsilon)
+        step_weights = step_weights.clamp_max(1.0 + delta)
+        first_step = torch.arange(step_weights.shape[1], device=step_weights.device).unsqueeze(0) == 0
+        step_weights = torch.where(first_step & valid_steps, torch.ones_like(step_weights), step_weights)
+        step_weights = step_weights * valid_steps
+
+        token_weights = step_weights.gather(1, safe_step_ids) * mask
+
+    return token_weights, step_divergences, step_weights, valid_steps
+
+
 def compute_topk_loss(
     config: ActorConfig,
     distillation_config: DistillationConfig,
@@ -389,11 +467,50 @@ def compute_distillation_loss_reverse_kl_estimator(
     assert teacher_log_probs.shape == student_log_probs.shape == response_mask_bool.shape
 
     loss_config: DistillationLossConfig = distillation_config.distillation_loss
+    estimator_student_log_probs = student_log_probs
+    if loss_config.stepwise_enable:
+        # SOD defines both the OPD estimator and d_k with the student policy that
+        # generated the trajectory. Keeping this signal fixed across PPO mini-batches
+        # matches the paper and the original implementation in the SOD repository.
+        estimator_student_log_probs = data["old_log_probs"]
+        if estimator_student_log_probs.is_nested:
+            estimator_student_log_probs = estimator_student_log_probs.to_padded_tensor(0.0)
+        assert estimator_student_log_probs.shape == teacher_log_probs.shape
+
     distillation_losses = kl_penalty(
-        logprob=student_log_probs, ref_logprob=teacher_log_probs, kl_penalty=loss_config.loss_mode
+        logprob=estimator_student_log_probs,
+        ref_logprob=teacher_log_probs,
+        kl_penalty=loss_config.loss_mode,
     )
     # Since k1 can be negative, log the mean absolute loss.
     metrics = {
         "distillation/abs_loss": Metric(AggregationType.MEAN, distillation_losses[response_mask_bool].abs().mean()),
     }
+
+    if loss_config.stepwise_enable:
+        token_weights, step_divergences, step_weights, valid_steps = compute_stepwise_opd_weights(
+            student_log_probs=estimator_student_log_probs,
+            teacher_log_probs=teacher_log_probs,
+            response_mask=response_mask_bool,
+            epsilon=loss_config.stepwise_epsilon,
+            delta=loss_config.stepwise_delta,
+        )
+        distillation_losses = distillation_losses * token_weights
+
+        valid_steps_float = valid_steps.to(step_weights.dtype)
+        valid_step_count = valid_steps_float.sum().clamp_min(1)
+        mean_divergence = (step_divergences * valid_steps_float).sum() / valid_step_count
+        mean_weight = (step_weights * valid_steps_float).sum() / valid_step_count
+        min_weight = torch.where(valid_steps, step_weights, torch.inf).min().nan_to_num(posinf=0.0)
+        max_weight = torch.where(valid_steps, step_weights, -torch.inf).max().nan_to_num(neginf=0.0)
+        steps_per_trajectory = valid_steps.sum(dim=1).float()
+        metrics.update(
+            {
+                "distillation/sod_divergence": Metric(AggregationType.MEAN, mean_divergence),
+                "distillation/sod_weight": Metric(AggregationType.MEAN, mean_weight),
+                "distillation/sod_weight_min": Metric(AggregationType.MIN, min_weight),
+                "distillation/sod_weight_max": Metric(AggregationType.MAX, max_weight),
+                "distillation/sod_steps": Metric(AggregationType.MEAN, steps_per_trajectory.mean()),
+            }
+        )
     return distillation_losses, metrics

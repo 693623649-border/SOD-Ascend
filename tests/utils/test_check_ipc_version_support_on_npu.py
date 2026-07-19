@@ -13,6 +13,8 @@
 # limitations under the License.
 
 import logging
+import os
+import subprocess
 import unittest
 from unittest.mock import Mock, mock_open, patch
 
@@ -158,6 +160,26 @@ class TestGetNPUVersions(unittest.TestCase):
 
         self.assertEqual(software_version, "25.5.0")
         self.assertEqual(cann_version, "8.3.rc1")
+
+    @patch.dict(os.environ, {"ASCEND_VISIBLE_DEVICES": "0,1,2,3,4,5,6,7"})
+    @patch("subprocess.run")
+    @patch("platform.machine")
+    @patch("os.path.exists")
+    @patch("builtins.open", new_callable=mock_open, read_data="version=9.0.0\n")
+    def test_get_npu_versions_uses_a3_board_mapping(self, mock_file, mock_exists, mock_machine, mock_run):
+        missing_board = subprocess.CalledProcessError(215, ["npu-smi"])
+        mock_run.side_effect = [
+            missing_board,
+            Mock(stdout="NPU ID Chip ID\n4 0\n4 1\n5 0\n", check=True),
+            Mock(stdout="Software Version : 25.5.0\n", check=True),
+        ]
+        mock_machine.return_value = "aarch64"
+        mock_exists.return_value = True
+
+        software_version, cann_version = get_npu_versions()
+
+        self.assertEqual((software_version, cann_version), ("25.5.0", "9.0.0"))
+        self.assertEqual(mock_run.call_args_list[-1].args[0][-1], "4")
 
     @patch("subprocess.run")
     def test_get_npu_versions_missing_software_version(self, mock_run):

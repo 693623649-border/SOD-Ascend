@@ -54,6 +54,16 @@ distillation_loss:
   # Upper bound for PPO clipping ratio.
   clip_ratio_high: 0.2
 
+  # Enable SOD step-wise on-policy distillation (arXiv:2605.07725).
+  # This is valid with loss_mode=k1 and use_policy_gradient=True.
+  stepwise_enable: false
+
+  # Numerical stability constant in the SOD divergence ratio.
+  stepwise_epsilon: 1.0e-6
+
+  # SOD weight cap offset: w_k <= 1 + stepwise_delta.
+  stepwise_delta: 0.2
+
 
 # Number of GPUs per node in the distillation teacher resource pool
 n_gpus_per_node: 8

@@ -98,6 +98,8 @@ celerybeat-schedule
 # virtualenv
 venv/
 .venv/
+.deps/
+external/
 ENV/
 !**/workers/env/
 

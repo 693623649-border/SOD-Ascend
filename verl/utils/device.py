@@ -196,33 +196,44 @@ def get_npu_versions() -> tuple[str, str]:
         result = subprocess.run(
             ["npu-smi", "info", "-t", "board", "-i", "1"], capture_output=True, text=True, check=True
         )
-    except subprocess.CalledProcessError:
-        # Card 1 not found (common in K8s with non-consecutive device IDs)
-        # Try first device from ASCEND_VISIBLE_DEVICES env var
-        visible_devices = os.environ.get("ASCEND_VISIBLE_DEVICES")
-        if not visible_devices:
-            raise  # Re-raise original error if env var not set
-
+    except subprocess.CalledProcessError as initial_error:
+        # ``ASCEND_VISIBLE_DEVICES`` contains runtime/logical IDs, whereas
+        # ``npu-smi -i`` expects a board ID.  They differ on A3 systems (for
+        # example, logical devices 0-7 can be hosted by boards 4-7).  Query
+        # npu-smi's mapping table before falling back to legacy ID guesses.
+        candidate_ids = []
         try:
-            npu_id = int(visible_devices.split(",")[0])
-        except (ValueError, IndexError):
-            raise  # Re-raise original error if env var format invalid
-
-        # Retry with the first available device from K8s
-        try:
-            result = subprocess.run(
-                ["npu-smi", "info", "-t", "board", "-i", str(npu_id)], capture_output=True, text=True, check=True
+            mapping = subprocess.run(
+                ["npu-smi", "info", "-m"], capture_output=True, text=True, check=True
             )
+            for line in mapping.stdout.splitlines():
+                columns = line.split()
+                if columns and columns[0].isdigit():
+                    candidate_ids.append(int(columns[0]))
         except subprocess.CalledProcessError:
-            # On A3 machines with one-card-two-die, the device ID is a die index.
-            # Try using the physical card index (npu_id // 2) instead.
-            physical_card_id = npu_id // 2
-            result = subprocess.run(
-                ["npu-smi", "info", "-t", "board", "-i", str(physical_card_id)],
-                capture_output=True,
-                text=True,
-                check=True,
-            )
+            pass
+
+        visible_devices = os.environ.get("ASCEND_VISIBLE_DEVICES", "")
+        try:
+            visible_id = int(visible_devices.split(",")[0])
+            candidate_ids.extend((visible_id, visible_id // 2))
+        except (ValueError, IndexError):
+            pass
+
+        last_error = initial_error
+        for candidate_id in dict.fromkeys(candidate_ids):
+            try:
+                result = subprocess.run(
+                    ["npu-smi", "info", "-t", "board", "-i", str(candidate_id)],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                break
+            except subprocess.CalledProcessError as error:
+                last_error = error
+        else:
+            raise last_error
 
     # Parse software version from output
     software_version = None

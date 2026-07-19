@@ -58,6 +58,13 @@ class DistillationLossConfig(BaseConfig):
         Lower bound for PPO clipping ratio.
     clip_ratio_high (float):
         Upper bound for PPO clipping ratio.
+    stepwise_enable (bool):
+        Whether to enable SOD step-wise reweighting for sampled reverse-KL
+        distillation. Tool observations are excluded using ``response_mask``.
+    stepwise_epsilon (float):
+        Numerical stability constant used in the SOD divergence ratio.
+    stepwise_delta (float):
+        Upper-bound offset for SOD weights, i.e. ``w_k <= 1 + delta``.
     loss_settings (DistillationLossSettings, optional):
         Runtime-populated settings based on loss_mode. Not set by user.
     """
@@ -86,6 +93,11 @@ class DistillationLossConfig(BaseConfig):
     clip_ratio: float = 0.2
     clip_ratio_low: float = 0.2
     clip_ratio_high: float = 0.2
+
+    # SOD: Step-wise On-policy Distillation (arXiv:2605.07725).
+    stepwise_enable: bool = False
+    stepwise_epsilon: float = 1e-6
+    stepwise_delta: float = 0.2
 
     # Store global batch info for loss aggregation:
     # dp_size: data parallel size
@@ -122,6 +134,19 @@ class DistillationLossConfig(BaseConfig):
                 "Directly backpropagating k1 loss is incorrect since gradient of k1 loss"
                 " wrt model weights does not depend on teacher log probabilities."
             )
+
+        if self.stepwise_enable:
+            if self.loss_mode not in {"kl", "k1"}:
+                raise ValueError(
+                    "SOD step-wise reweighting requires the sampled reverse-KL estimator "
+                    f"loss_mode='k1' (or its 'kl' alias), but got {self.loss_mode!r}."
+                )
+            if not self.use_policy_gradient:
+                raise ValueError("SOD step-wise k1 distillation requires use_policy_gradient=True.")
+            if self.stepwise_epsilon <= 0:
+                raise ValueError("stepwise_epsilon must be greater than zero.")
+            if self.stepwise_delta < 0:
+                raise ValueError("stepwise_delta must be non-negative.")
 
 
 @dataclass

@@ -350,6 +350,28 @@ Lower bound of the PPO clip range. Default: `0.2`.
 
 Upper bound of the PPO clip range. Default: `0.2`.
 
+### SOD step-wise weighting
+
+`stepwise_enable` activates Step-wise On-policy Distillation (SOD) for the
+sampled reverse-KL estimator. It requires `loss_mode=k1` (or the `kl` alias)
+and `use_policy_gradient=true`.
+
+Assistant-token steps are the contiguous non-zero spans in `response_mask`;
+tool observations and padding are therefore excluded. For step $k$, SOD uses
+the rollout policy's frozen `old_log_probs` to compute
+
+$$
+d_k = \frac{1}{|I_k|}\sum_{t\in I_k}
+\left|\log\pi_{\mathrm{old}}(y_t)-\log\pi_T(y_t)\right|,
+\qquad
+w_k = \min\left(\frac{d_1+\epsilon}{d_k+\epsilon},1+\delta\right),
+$$
+
+with $w_1=1$. `stepwise_epsilon` is $epsilon$ (default `1e-6`) and
+`stepwise_delta` is $delta$ (default `0.2`). The ratio is the telescoped form
+of the adjacent-step product in the SOD paper. Weights are detached and remain
+fixed across PPO mini-batches.
+
 ### `distillation.distillation_loss.global_batch_info` / `loss_settings`
 
 Internal fields populated at runtime — **do not set from the user side.**
@@ -474,6 +496,23 @@ distillation:
 ```
 
 When `use_task_rewards=false`, the PPO/GRPO task-reward loss is zeroed and the update optimizes only the distillation loss.
+
+### SOD: GRPO plus step-wise PG OPD
+
+```yaml
+distillation:
+   distillation_loss:
+      loss_mode: k1
+      use_task_rewards: true
+      distillation_loss_coef: 1.0
+      use_policy_gradient: true
+      stepwise_enable: true
+      stepwise_epsilon: 1.0e-6
+      stepwise_delta: 0.2
+```
+
+An Ascend A3 end-to-end example, including cold-start SFT, multi-turn tools,
+teacher serving, and W&B logging, is available under `examples/SOD`.
 
 ### Multi-teacher OPD
 
