@@ -28,7 +28,8 @@ vLLM-Ascend 权重同步和 W&B 上报均已在本机跑通。正式论文等价
 ```text
 repository  /home/wxq/project/SOD-Ascend
 upstream    https://github.com/verl-project/verl.git
-branch      main
+published   https://github.com/693623649-border/SOD-Ascend.git
+branch      sod-ascend
 base commit e003163
 verl        0.9.0.dev0
 ```
@@ -69,34 +70,252 @@ Open-AgentRL-30K ──► student 多轮 rollout ──► SandboxFusion 工具
                                 同步到 vLLM rollout 副本
 ```
 
-### 2.2 Step-wise OPD
+### 2.2 Agentic 任务建模
 
-`response_mask=1` 的每段连续 assistant token 被视为一个 reasoning step；工具返回内容和
-padding 的 mask 为 0，不参与蒸馏。对第 `k` 个 step 的 token 集合 `I_k`：
+这里的 agentic 任务不是单轮“输入问题、直接输出答案”，而是带外部环境反馈的
+tool-integrated reasoning（TIR）。对一条样本，训练时可把状态和动作理解为：
+
+| 元素 | 本仓库中的具体含义 |
+|---|---|
+| 初始状态 | 原始问题、任务类型、Hermes 工具 schema 和此前为空的消息历史 |
+| agent 状态 `h_k` | 原始问题加截至第 `k` 轮的全部 `user/assistant/tool` 消息及 token 历史 |
+| 文本动作 | student 生成的分析、最终答案和 Hermes tool-call JSON |
+| 工具动作 | `code_interpreter(code: string)` 中的 Python 源码 |
+| 环境转移 | 把源码提交给外部 SandboxFusion `/run_code`，再把执行结果追加为 `tool` 消息 |
+| observation | compile stderr、run stdout、run stderr，或显式 `SandboxError` |
+| 终止条件 | assistant 未再产生工具调用，或达到 response/turn 上限 |
+| outcome reward | math/science 的 boxed-answer 正确性，或 code 测试用例是否全部通过 |
+
+单条轨迹的状态机为：
 
 ```text
-d_k = mean_{t in I_k} |log p_student_old(y_t) - log p_teacher(y_t)|
+PENDING
+  │  注入 problem、chat template、Hermes tool schema
+  ▼
+GENERATING ── assistant 没有 tool call ───────────────► TERMINATED
+  │
+  ├─ assistant text / reasoning / tool-call token: response_mask = 1
+  │
+  └─ 解析到 code_interpreter 调用
+                    │
+                    ▼
+             PROCESSING_TOOLS
+                    │  POST SandboxFusion /run_code
+                    │  tool observation token: response_mask = 0
+                    └──────────────────────────────────────► GENERATING
+```
+
+`ToolAgentLoop` 保存的训练轨迹可写成：
+
+```text
+prompt_ids
+  + assistant_step_1(mask=1)
+  + tool_observation_1(mask=0)
+  + assistant_step_2(mask=1)
+  + ...
+  + terminal_answer(mask=1)
+  + padding(mask=0)
+```
+
+这种 mask 同时承担三个职责：
+
+1. actor 只在 student 自己生成的 token 上计算 policy loss；
+2. teacher 虽然读取工具 observation 作为后续推理上下文，但工具 token 本身不产生蒸馏 loss；
+3. 连续的 `mask=1` 区间天然构成 SOD reasoning step，`mask=0` 的 observation 则切开前后步骤。
+
+任务并不是为每种数据源实现一套独立 agent。所有样本统一使用 `tool_agent` 和同一个 Python
+工具，区别集中在 prompt、ground truth 和 verifier：
+
+| 任务 | agent 被要求完成的工作 | terminal 输出 | verifier |
+|---|---|---|---|
+| Math / AIME | 先形成解题策略，按需用 Python 精确计算或验证 | `\boxed{数值}` | 严格 boxed-answer 匹配 |
+| Science / GPQA | 推理选项并可用工具做数值验证 | `\boxed{大写选项字母}` | 严格 boxed-answer 匹配 |
+| Code / LiveCodeBench | 分析算法、按需在 sandbox 中运行候选程序 | 仅 Python code block | SandboxFusion 执行测试用例 |
+
+Open-AgentRL-30K 中 `math_dapo` 和 `mega-science` 已包含论文使用的 TIR 指令，适配器不会再次
+包裹完整 prompt，只补充最终答案格式约束。工具是 stateless function tool：每次调用都是一次
+独立的 sandbox 请求，训练进程不直接执行模型生成代码，也不把宿主机文件系统当作环境状态。
+
+环境奖励是稀疏的 trajectory-level outcome：正确为 `+1`，错误基础值为 `-1`。失败轨迹按
+`num_turns` 在第 2 turn 之后每多一轮增加 `0.05`，但最高只到 `-0.6`；因此 shaping 只能区分
+失败轨迹的交互深度，不能把错误答案变成正例，也不检查该轮工具调用是否真正有效。奖励最终写在
+response 的最后一个有效位置，再由 GRPO 在同一 prompt 的 `n=16` 条 rollout 内做组内归一化。
+
+### 2.3 Teacher–student 设计
+
+本实验是异构规模、同 tokenizer 的单 teacher OPD：
+
+| 项目 | Student | Teacher |
+|---|---|---|
+| 模型 | cold-start 后的 Qwen3-1.7B | SOD-GRPO_teacher-4B |
+| 结构 | 28 层、hidden 2048、16 attention heads | 36 层、hidden 2560、32 attention heads |
+| 训练角色 | 生成轨迹并通过 FSDP2 更新参数 | 冻结、仅做 vLLM prompt-logprob forward |
+| 设备 | 6 NPU：actor + 3 个 TP=2 rollout replica | 2 NPU：1 个 TP=2 inference replica |
+| 是否选择工具 | 是 | 否 |
+| 是否生成监督答案 | 是，student 生成 on-policy trajectory | 否，不生成替代 trajectory |
+| 是否接收 task reward | 是 | 否 |
+| 是否反向传播 | 是 | 否 |
+
+三份模型的 tokenizer 映射已经在本机逐 token 检查，`len(tokenizer)=151669`、
+`config.vocab_size=151936`，base、SFT student 和 teacher 的 token-to-id 映射零差异。这个条件
+非常重要，因为 teacher 接收的是 student 已生成的 token IDs，而不是把解码文本用另一套
+tokenizer 重新编码。
+
+Teacher/student 的实际时序如下：
+
+1. 当前 student 的 vLLM replica 从 `pi_rollout` 采样完整多轮轨迹 `y`；teacher 不参与采样。
+2. 轨迹中的工具调用由 SandboxFusion 执行，observation 被拼回 student 状态，形成后续生成上下文。
+3. actor FSDP2 对 student trajectory 重新计算并冻结 `old_log_probs = log pi_old(y_t|h_t)`，作为
+   本轮 PPO anchor，同时用于 SOD divergence。
+4. 完整 `prompt_ids + response_ids` 被原样送入 teacher；teacher 请求
+   `prompt_logprobs=0, max_tokens=1, temperature=1.0`，只返回每个既有 sampled token 的
+   `log pi_T(y_t|h_t)`。`max_tokens=1` 只是复用 vLLM generate 接口时的占位 completion 配置，
+   该额外 token 不作为监督，也不会形成 teacher trajectory；`temperature=1.0` 对已有 token 的
+   prompt log-prob forward 不产生采样作用。
+5. Teacher 会看到工具 observation，所以它对下一段 assistant token 的概率以真实 agent history
+   为条件；但 observation 对应 `response_mask=0`，不会直接进入 teacher/student loss。
+6. student 用 task reward 和 teacher log-prob 完成一次更新，随后把新权重同步到 3 个 rollout
+   replica；下一批数据才由更新后的 student 重新采样。
+
+一次更新中需要区分四个概率来源：
+
+| 符号 | 来源 | 是否更新 | 用途 |
+|---|---|---|---|
+| `pi_rollout` | vLLM 中生成轨迹时的 student 权重 | 本批固定 | 采样动作，并保留 rollout log-prob 诊断信息 |
+| `pi_old` | rollout 后由 FSDP2 student 重算的 anchor | 本批固定 | PPO ratio 分母、`k1` estimator 和 step divergence |
+| `pi_theta` | actor optimizer 正在更新的 student | 是 | PPO ratio 分子和唯一主要梯度路径 |
+| `pi_T` | 冻结的 4B teacher | 否 | 对 student sampled token 提供 dense log-prob |
+
+默认是 decoupled log-prob 路径，因此 `pi_old` 由 actor 重算，而不是直接把 vLLM 的
+`pi_rollout` log-prob 当作 PPO anchor；这可隔离 vLLM 与 FSDP2 kernel/精度差异。两者的相关性
+仍作为 rollout/actor 一致性指标监控。
+
+这就是“on-policy”的含义：监督落在 student 当前实际访问的状态和动作上，而不是 teacher
+离线生成的数据上。它减少了传统离线蒸馏的 exposure bias，但也引入 SOD 论文关注的问题：一旦
+student 发出错误工具调用，错误 observation 会改变后续状态；teacher 被迫在偏离其正常分布的
+历史上评分，后续 teacher signal 可能越来越不可靠。因此本仓库不对所有 step 使用同一强度，
+而是以 step divergence 作为监督可靠性的代理。
+
+### 2.4 Loss 设计
+
+#### Cold-start SFT loss
+
+第一阶段使用标准 masked next-token cross entropy：
+
+```text
+L_SFT = - sum_t m_t log pi_student(y_t | y_<t) / sum_t m_t
+```
+
+multi-turn SFT 数据中 assistant message 的 `m_t=1`，system、user、tool observation 和 padding 的
+`m_t=0`。因此 SFT 同时学习自然语言 reasoning、Hermes tool-call 格式和 terminal answer，
+但不会被要求预测环境返回的 stdout/stderr。SFT 的作用是先让 1.7B student 进入可稳定探索的
+TIR policy 区域；正式 SOD 从最终 `global_step_465/huggingface` 开始，而不是从 base 直接开始。
+
+#### Outcome reward 与 GRPO loss
+
+对同一个 prompt 采样 `G=16` 条轨迹，trajectory `i` 的最终规则奖励记为 `R_i`。当前 GRPO
+默认按组内标准差归一化：
+
+```text
+A_i_task = (R_i - mean_j(R_j)) / (std_j(R_j) + epsilon_grpo)
+```
+
+`A_i_task` 被广播到该轨迹所有 `response_mask=1` 的 assistant token。若同组 16 条轨迹奖励完全
+相同，GRPO task advantage 为 0，此时仍可由 teacher 提供非零的 dense SOD 信号。当前关闭
+`algorithm.use_kl_in_reward` 和 actor KL loss，所以不存在额外 reference-policy KL 项。
+
+令当前可训练 policy 与 rollout anchor 的 importance ratio 为：
+
+```text
+r_t(theta) = exp(log pi_theta(y_t|h_t) - log pi_old(y_t|h_t))
+```
+
+task 分支使用 verl 的 `vanilla` clipped PPO objective，默认上下 clip ratio 均为 `0.2`，最终只在
+assistant mask 上按 token mean 聚合。
+
+#### Sampled reverse-KL 与 step-wise 权重
+
+本仓库没有传输 teacher 的完整 vocabulary logits，也没有让 teacher 产生 soft target sequence。
+`loss_mode=k1` 使用 student sampled action 上的单样本 reverse-KL estimator：
+
+```text
+g_t = log pi_old(y_t|h_t) - log pi_T(y_t|h_t)
+```
+
+对第 `k` 个连续 assistant step 的 token 集合 `I_k`：
+
+```text
+d_k = mean_{t in I_k} |g_t|
 w_1 = 1
 w_k = min((d_1 + epsilon) / (d_k + epsilon), 1 + delta)
 ```
 
-当前配置为 `epsilon=1e-6`、`delta=0.2`。后续使用 `w_k` 加权 sampled reverse-KL
-（`k1`）OPD 信号，并与 GRPO task advantage 一起通过 policy-gradient 路径更新 student。
-比值形式是论文相邻 step 连乘权重的望远镜化等价形式。
+当前 `epsilon=1e-6`、`delta=0.2`。第二个式子是论文相邻 step 比值连乘
+`product_{u<k}(d_u+epsilon)/(d_{u+1}+epsilon)` 的望远镜化形式。其行为是：
 
-实现上的关键点：
+- 后续 step divergence 突然增大时，`w_k < 1`，减弱可能误导的 teacher signal；
+- student 重新与 teacher 对齐、`d_k` 下降时，权重可以恢复甚至略高于 1；
+- 上界 `1+delta=1.2` 防止重新对齐时权重异常放大；权重没有正的硬下界，可在严重漂移时接近 0；
+- `w_k` 在 `torch.no_grad()` 中由 `old_log_probs` 计算，在 PPO mini-batch 更新期间保持固定。
 
-- 使用生成轨迹时冻结的 `old_log_probs`，权重在一次 PPO 更新的各 mini-batch 中保持不变；
-- 权重计算处于 `torch.no_grad()`，不会形成第二条梯度路径；
-- step 聚合使用 `scatter_add_` 等设备端 tensor 操作；
-- 工具观察和 padding 不影响 `d_k`，同时作为 step 边界；
-- 输出 `sod_divergence`、`sod_weight`、`sod_weight_min/max` 和 `sod_steps` 指标。
+加权后的 token-level distillation advantage 是：
+
+```text
+A_t_sod = - stop_gradient(w_k * g_t),  t in I_k
+```
+
+直观上，若 teacher 对 student 已采样 token 给出更高概率，则 `g_t<0`、`A_t_sod>0`，SOD 分支
+提高该 token 的概率；反之则降低。`A_t_sod` 同样进入独立的 clipped PPO policy-gradient
+objective，而不是直接把 `g_t` 当作可反向传播的 supervised KL。这样梯度只经过当前
+`log pi_theta`，不会经过 teacher、`old_log_probs`、`d_k` 或 `w_k`。
+
+#### 最终 actor objective
+
+代码实际计算的是两个 policy loss 标量之和：
+
+```text
+L_actor = L_PPO_task(A_task) + lambda_sod * L_PPO_sod(A_sod)
+lambda_sod = 1.0
+```
+
+需要注意，它不是先构造 `A_task + lambda_sod*A_sod` 再只做一次 clipping；两个分支分别经过
+PPO ratio/clipping 后才相加，因此在发生 clipping 时两者不完全等价。当前
+`use_task_rewards=True`、`use_policy_gradient=True`、`policy_loss_mode=vanilla`，SOD 不是纯
+teacher imitation，GRPO outcome 与 teacher dense supervision 会在同一个 actor optimizer step
+中共同更新 student。`loss_max_clamp` 和 `log_prob_min_clamp` 都为 `null`，entropy coefficient
+为 0，最终 aggregation 为 `token-mean`。
+
+可训练与冻结的梯度路径为：
+
+```text
+task reward ──► group-normalized A_task ───────────────┐
+                                                       ├─► clipped PG ─► student gradient
+teacher logprob ─┐                                     │
+old student logp ├─► g_t ─► d_k/w_k ─► A_sod(detach) ─┘
+response_mask ───┘
+
+teacher parameters / old_log_probs / d_k / w_k: no gradient
+current student log pi_theta: gradient enabled
+```
+
+训练需要同时监控 outcome 与 distillation，而不能只看总 loss：
+
+- `acc`、task reward 和 GRPO advantage：任务是否真正完成；
+- `actor/distillation/abs_loss`：sampled `k1` 信号的绝对强度；
+- `actor/distillation/sod_divergence`：step 平均 teacher/student 偏差；
+- `actor/distillation/sod_weight`、`sod_weight_min/max`：监督被抑制或恢复的程度；
+- `actor/distillation/sod_steps`：每条 trajectory 的有效 assistant step 数；
+- `actor/pg_clipfrac` 与 `actor/distillation/pg_clipfrac` 等两套 PG 指标：task/SOD 分支相对
+  `pi_old` 的更新幅度。
 
 核心代码：
 
+- [`examples/SOD/sod_data.py`](../examples/SOD/sod_data.py)
+- [`examples/SOD/sandbox_fusion_tool.py`](../examples/SOD/sandbox_fusion_tool.py)
+- [`verl/experimental/agent_loop/tool_agent_loop.py`](../verl/experimental/agent_loop/tool_agent_loop.py)
+- [`verl/experimental/teacher_loop/teacher_manager.py`](../verl/experimental/teacher_loop/teacher_manager.py)
 - [`verl/trainer/distillation/losses.py`](../verl/trainer/distillation/losses.py)
 - [`verl/workers/config/distillation.py`](../verl/workers/config/distillation.py)
-- [`verl/trainer/config/distillation/distillation.yaml`](../verl/trainer/config/distillation/distillation.yaml)
 - [`tests/trainer/distillation/test_sod_stepwise_on_cpu.py`](../tests/trainer/distillation/test_sod_stepwise_on_cpu.py)
 
 ## 3. 本机硬件与软件环境
@@ -276,6 +495,9 @@ validation 显式设置 `temperature=1.0`、`top_p=0.6`、`do_sample=True`。mul
 
 ### 6.3 蒸馏损失
 
+本节列出运行参数；完整的 sampled `k1`、step weight、GRPO 分支、最终 objective 和梯度路径见
+[2.4 Loss 设计](#24-loss-设计)。
+
 | 配置项 | 值 |
 |---|---:|
 | loss mode | sampled reverse-KL `k1` |
@@ -453,8 +675,9 @@ run stdout 和 run stderr 拼接；服务异常时返回显式 `SandboxError`，
 | 正确 | `+1.0` |
 | 错误 | 基础 `-1.0`，多于 2 个 turns 后每轮 `+0.05` shaping，最高仍不超过 `-0.6` |
 
-这种 shaping 不会把错误答案变成正奖励；它只在失败轨迹之间保留少量“是否进行有效多轮工具
-交互”的差异。GRPO task reward 保持开启，同时叠加 step-wise OPD 信号。
+这种 shaping 不会把错误答案变成正奖励；它只按 `num_turns` 在失败轨迹之间保留少量多轮
+交互深度差异，并不验证每次工具调用是否有效。GRPO task reward 保持开启，同时叠加
+step-wise OPD 信号。
 
 #### Agentic 轨迹与 SOD step 的关系
 
@@ -490,7 +713,8 @@ run stdout 和 run stderr 拼接；服务异常时返回显式 `SandboxError`，
 7. student FSDP2 worker 计算 rollout token 的 `old_log_probs`。
 8. teacher TP=2 对同一批 student token 计算 teacher log-prob，不从 teacher 重新采样轨迹。
 9. 使用 `response_mask` 划分 assistant steps，计算每个 step 的 `d_k` 和 `w_k`。
-10. 合并 GRPO task advantage 与加权 k1 OPD 信号，执行 student 反向传播和 optimizer step。
+10. 分别计算 GRPO task clipped-PPO loss 与加权 k1 SOD clipped-PPO loss，再以系数 1.0 相加，
+    执行 student 反向传播和 optimizer step。
 11. 把新 student 权重同步到 3 个 vLLM rollout replica。
 12. 按频率执行验证、保存 checkpoint，并把指标写入 W&B `sod_ascend` project。
 
